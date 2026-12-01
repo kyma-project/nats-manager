@@ -8,6 +8,11 @@ on:
         default: ""
         required: true
 
+permissions:
+  contents: write # required for creating releases and pushing tags
+  id-token: write # required for notify-sbom (OIDC)
+  actions: read   # required for reusable workflows (release report uploader)
+
 jobs:
   verify-release-status:
     name: Validate release
@@ -16,7 +21,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -28,6 +33,26 @@ jobs:
 
       - name: Verify that the tag ${{ github.event.inputs.version }} does not exist
         run: ./.github/scripts/check_tag_does_not_exist.sh ${{ github.event.inputs.version }}
+
+  unit-tests:
+    name: Unit tests
+    needs: verify-release-status
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Go dependencies
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "./go.mod"
+          check-latest: true
+          cache-dependency-path: "./go.sum"
+
+      - run: go version
+
+      - name: Run unit tests
+        run: make test
 
   create-draft:
     name: Create a draft release
@@ -45,7 +70,7 @@ jobs:
           private-key: ${{ secrets.EPP_RELEASE_APP_PRIVATE_KEY }}
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
@@ -87,7 +112,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout eventing-tools
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 'kyma-project/eventing-tools'
           path: 'kyma-project/eventing-tools'
@@ -124,7 +149,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -133,8 +158,114 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./.github/scripts/publish_release.sh ${{ needs.create-draft.outputs.release_id }}
 
+  e2e:
+    name: e2e
+    needs: [ create-draft, wait-for-build-job ]
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_IMAGE: europe-docker.pkg.dev/kyma-project/prod/nats-manager:${{ github.event.inputs.version }}
+      E2E_LOG_LEVEL: debug
+      KYMA_STABILITY: "unstable"
+      KYMA: "./hack/kyma"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Go dependencies
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "./go.mod"
+          check-latest: true
+          cache-dependency-path: "./go.sum"
+
+      - run: go version
+
+      - name: Install k3d tools
+        run: |
+          make -C hack/ci/ install-k3d-tools
+
+      - name: Install Kyma CLI & setup k3d cluster using kyma CLI
+        run: |
+          make kyma
+          make -C hack/ci/ create-k3d
+          kubectl version
+          kubectl cluster-info
+
+      - name: Install the NATS CRD on the cluster
+        run: |
+          make install IMG=$DOCKER_IMAGE
+
+      - name: Create kyma-system namespace
+        run: |
+          kubectl create namespace kyma-system
+
+      - name: Deploy the controller to the cluster
+        run: |
+          make deploy IMG=$DOCKER_IMAGE
+
+      - name: Setup and test NATS CR
+        run: |
+          make e2e-setup
+
+      - name: Run NATS bench
+        run: |
+          go install github.com/nats-io/natscli/nats@v0.1.6
+          export PATH=$HOME/go/bin:$PATH
+          make e2e-bench
+
+      - name: Test NATS-server
+        run: |
+          make e2e-nats-server
+
+      - name: Cleanup NATS CR
+        run: |
+          make e2e-cleanup
+
+      # the following steps only run on failure to help finding the cause of the failure
+
+      - name: List CRDs
+        if: failure()
+        run: |
+          kubectl get crd
+
+      - name: List Namespaces
+        if: failure()
+        run: |
+          kubectl get namespaces
+
+      - name: List StatefulSets
+        if: failure()
+        run: |
+          kubectl get sts --all-namespaces
+
+      - name: List Pods
+        if: failure()
+        run: |
+          kubectl get po --all-namespaces
+
+      - name: List PVCs
+        if: failure()
+        run: |
+          kubectl get pvc --all-namespaces
+
+      - name: List NATS CR
+        if: failure()
+        run: |
+          kubectl get nats --all-namespaces
+
+  upload-release-report:
+    needs: [ unit-tests, e2e ]
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@main
+    secrets: inherit
+    with:
+      release_version: ${{ github.event.inputs.version }}
+
   notify-sbom:
-    needs: publish-release
+    needs: upload-release-report
+    if: always() && !cancelled() && needs.upload-release-report.result == 'success'
     permissions:
       id-token: write
       contents: read
