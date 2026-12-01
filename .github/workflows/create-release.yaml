@@ -8,6 +8,11 @@ on:
         default: ""
         required: true
 
+permissions:
+  contents: write # required for creating releases and pushing tags
+  id-token: write # required for notify-sbom (OIDC)
+  actions: read   # required for reusable workflows (release report uploader)
+
 jobs:
   verify-release-status:
     name: Validate release
@@ -36,7 +41,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache Go dependencies
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "./go.mod"
           check-latest: true
@@ -163,7 +168,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache Go dependencies
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "./go.mod"
           check-latest: true
@@ -246,7 +251,7 @@ jobs:
 
   upload-release-report:
     needs: [ unit-tests, e2e ]
-    if: always() && !cancelled() && needs.unit-tests.result == 'success' && needs.e2e.result == 'success'
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
     uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@main
