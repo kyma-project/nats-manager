@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: write # required for creating releases and pushing tags
-  id-token: write # required for notify-sbom (OIDC)
   actions: read   # required for reusable workflows (release report uploader)
 
 jobs:
@@ -262,15 +261,3 @@ jobs:
     secrets: inherit
     with:
       release_version: ${{ github.event.inputs.version }}
-
-  notify-sbom:
-    needs: upload-release-report
-    if: always() && !cancelled() && needs.upload-release-report.result == 'success'
-    permissions:
-      id-token: write
-      contents: read
-    uses: kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@main
-    secrets: inherit
-    with:
-      component: kyma-project.io/module/nats
-      version: ${{ inputs.version }}
